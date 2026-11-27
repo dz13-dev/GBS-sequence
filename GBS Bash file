@@ -1,0 +1,115 @@
+#!/bin/bash
+#define variables, file paths 
+fq_1='/path/forward_file.fastq.gz'
+fq_2='/path/reverse_file.fastq.gz.fastq.gz'
+outdir="output"
+fq_1="1.1"
+fq_2="2.2"
+if [[ ! -d $outdir ]];then
+        mkdir $outdir
+fi
+step=$1
+#demultiplex and repair the barcode and cutsites, filter the reads quality
+#barcode file has empty line
+if [[ $step == 1 ]];then
+/path_radtags_location\
+-1  ./1.1.fq.gz \
+-2  ./2.2.fq.gz \
+-o  $outdir \
+-b ./Barcodes1_96_stack.txt \
+--inline-inline \
+--threads 50 \
+--in-type gzfastq \
+--quality \
+--renz-1 pstI \
+--renz-2 mspI \
+--retain-header \
+--encoding 'phred33' \
+--score-limit 10  \
+-D -r
+fi
+samples=`find gbs adapter/ -name '*1.fq.gz' -exec basename {} .1.fq.gz  \; | grep -v 'rem'`
+ref='/data.genome.fasta'
+if [[ $step == 2 ]];then
+trim_dir="./trimmed/"
+if [[ ! -d $trim_dir ]];then
+        mkdir -p $trim_dir
+fi
+
+### cut tail, trim N base at the end. only trim the end. it will stop if the fisrt window meet the quality .
+
+for s in $samples
+do
+        echo "home/directory -i clean_gbs_96_adapter/$s.1.fq.gz -I  clean_gbs_96_adapter/$s.2.fq.gz -o $trim_dir/$s.1.trimmed.fq.gz -O $trim_dir/$s.2.trimmed.fq.gz --length_required number  --cut_right --cut_right_window_size 4 --cut_right_mean_quality number"
+done > fastp_trim.command
+fi
+#FastQC to check the quality
+#multiqc ./trimmed
+#map to reference genome
+if [[ $step == 3 ]];then
+#bwa index $ref
+if [[ ! -d ./align_bam ]];then
+        mkdir -p ./align_bam
+fi
+for s in $samples
+do
+#####compress level -l
+echo "bwa mem -t 3 -R "\'@RG\\tID:GBS_pet\\tSM:$s\\tLB:LIB.$s\\tPL:ILLUMINA\'" $ref trimmed/$s.1.trimmed.fq.gz trimmed/$s.2.trimmed.fq.gz|samtools sort -O BAM -T $s -l 3  -@ 2 -o align_bam/$s.bam "
+done > bwa.command
+fi
+if [[ $step == 4 ]];then
+if [[ ! -d ./rmdup_bam ]];then
+        mkdir -p ./rmdup_bam
+fi
+for s in $samples
+do
+        echo " /home/reference.fai MarkDuplicates -INPUT align_bam/$s.bam -OUTPUT rmdup_bam/$s.rmdup.sorted.bam -METRICS_FILE rmdup_bam/$s.metrics  -REMOVE_DUPLICATES true -ASSUME_SORTED true -VALIDATION_STRINGENCY LENIENT -CREATE_INDEX true"
+done > picard.rmdup.command
+fi
+if [[ $step == 5 ]];then
+# gatk4 install
+# JAVA 17 needed, scp to local PC
+export JAVA_HOME=~/jdk-17.0.0.1; export PATH=$JAVA_HOME/bin:$PATH
+# git lfs install see https://gist.github.com/pourmand1376/bc48a407f781d6decae316a5cfa7d8ab for instruction. x64==amd64
+# download gatk aabd run ./gradlew bundle
+# export the JAVA evironment before running gatk
+if [[ ! -d ./gvcf ]];then
+        mkdir -p ./gvcf
+fi
+for s in $samples
+do      echo "~/practice/gatk-4.7.0.0/gatk --java-options \"-Xmx15g\" HaplotypeCaller -R  $ref -I  rmdup_bam/$s.rmdup.sorted.bam -ERC GVCF -O gvcf/$s.gvcf.vcf"
+done>gvcf.command
+fi
+if [[ $step == 6 ]];then
+
+        ls ./gvcf/*gvcf.vcf|while read id; do temp=${id##*/};echo -e "${temp%%.gvcf.vcf*}\t$id";done > sample_gvcf_lists
+
+        for chr in `cut -f 1 $ref.fai`
+        do
+                echo "~/software/gatk/gatk GenomicsDBImport --genomicsdb-workspace-path ./genome_db/$chr --batch-size 100 -L $chr  --sample-name-map sample_gvcf_lists  --reader-threads 5"
+        done > combine_db.command
+fi
+
+if [[ $step == 7 ]];then
+if [[ ! -d ./vcfs ]];then
+        mkdir -p ./vcfs
+fi
+for chr in `cut -f 1 $ref.fai`
+do
+        echo "~/software/gatk/gatk GenotypeGVCFs -R $ref -V gendb://./genome_db/$chr -L $chr --heterozygosity 0.01 -O ./vcfs/H.pet.gbs.${chr}.vcf"
+done>genotypevcf.command
+fi
+if [[ $step == 8 ]];then
+if [[ ! -d ./final_output ]];then
+        mkdir -p ./final_output
+fi
+        all_vcfs=`ls ./vcfs/*vcf | xargs -n1 printf "%s\t"`
+        /home/zlong/software/bcftools/bcftools concat $all_vcfs -Oz > ./final_output/H.pet.gbs.vcf.gz&&tabix -p vcf ./final_output/H.pet.gbs.vcf.gz
+        vcftools --gzvcf ./final_output/H.pet.gbs.vcf.gz --depth
+        vcftools --gzvcf ./final_output/H.pet.gbs.vcf.gz --missing-indv
+        awk '$5 > 0.9 {print $1}'  out.imiss  > remove.inds.txt
+
+#~/software/bcftools/bcftools annotate --set-id +'%CHROM\:%POS' -o H.pet.gbs.bialleles.mis0.5.annotated.vcf H.pet.gbs.bialleles.mis0.5.recode.vcf
+        vcftools --gzvcf ./final_output/final.gbs.vcf.gz --remove-indels --remove remove.inds.txt  --recode --recode-INFO-all --out ./final_output.rmind
+
+fi
